@@ -8,6 +8,7 @@ import android.content.*
 import android.content.pm.ServiceInfo
 import android.graphics.Bitmap
 import android.graphics.Color
+import android.graphics.drawable.Icon
 import android.media.*
 import android.media.projection.*
 import android.media.session.*
@@ -23,10 +24,12 @@ class LightService : Service() {
     companion object {
         @Volatile var status = "Detenido"; @Volatile var color = Color.BLACK; @Volatile var mode = "off"
         @Volatile var song = Color.rgb(255, 80, 0); @Volatile var title = ""; @Volatile var artist = ""; @Volatile var art: Bitmap? = null
-        @Volatile var bpm = 0; @Volatile var bassLvl = 0f
+        @Volatile var bpm = 0; @Volatile var bassLvl = 0f; @Volatile var pulseLvl = 0f
         @Volatile var mOn = true; @Volatile var mHue = 280f; @Volatile var mSat = 100; @Volatile var mBri = 100; @Volatile var mFx = 0; @Volatile var mSpeed = 50
         @Volatile var style = 1; @Volatile var useArt = true; @Volatile var mfx = 0
         @Volatile var pal = intArrayOf(Color.rgb(255, 80, 0))
+        @Volatile var autoFx = false; @Volatile var drops = true; @Volatile var sleepAt = 0L
+        @Volatile var gR = 100; @Volatile var gG = 100; @Volatile var gB = 100; @Volatile var order = 0; @Volatile var gamma10 = 14
     }
 
     @Volatile private var running = false
@@ -49,7 +52,9 @@ class LightService : Service() {
         if (i == null || i.action == "STOP") { stopSelf(); return START_NOT_STICKY }
         val music = i.action != "MANUAL"
         getSystemService(NotificationManager::class.java).createNotificationChannel(NotificationChannel("l", "Luces", NotificationManager.IMPORTANCE_LOW))
-        val n = Notification.Builder(this, "l").setContentTitle("Luces conectadas").setSmallIcon(android.R.drawable.ic_media_play).build()
+        val stop = PendingIntent.getService(this, 0, Intent(this, LightService::class.java).setAction("STOP"), PendingIntent.FLAG_IMMUTABLE)
+        val n = Notification.Builder(this, "l").setContentTitle("Luces conectadas").setSmallIcon(android.R.drawable.ic_media_play)
+            .addAction(Notification.Action.Builder(Icon.createWithResource(this, android.R.drawable.ic_menu_close_clear_cancel), "Detener", stop).build()).build()
         startForeground(1, n, if (music) ServiceInfo.FOREGROUND_SERVICE_TYPE_MEDIA_PROJECTION else ServiceInfo.FOREGROUND_SERVICE_TYPE_CONNECTED_DEVICE)
         mode = "switching"; th?.join(500)
         proj?.stop(); proj = null
@@ -110,16 +115,24 @@ class LightService : Service() {
         gatt?.writeCharacteristic(c)
     }
 
+    // Aplica balance de color, contraste (gamma) y orden de canales de la cinta
     private fun out(c: Int, b: Float) {
-        val r = (Color.red(c) * b).toInt(); val g = (Color.green(c) * b).toInt(); val bl = (Color.blue(c) * b).toInt()
+        val gm = gamma10 / 10f
+        fun ch(v: Int, gain: Int) = (255f * (v / 255f * b).coerceIn(0f, 1f).pow(gm) * gain / 100f).toInt().coerceIn(0, 255)
+        val r = ch(Color.red(c), gR); val g = ch(Color.green(c), gG); val bl = ch(Color.blue(c), gB)
         color = Color.rgb(r, g, bl)
-        write(cmd(0, 5, 3, r, g, bl))
+        val o = when (order) { 1 -> intArrayOf(r, bl, g); 2 -> intArrayOf(g, r, bl); 3 -> intArrayOf(g, bl, r); 4 -> intArrayOf(bl, r, g); 5 -> intArrayOf(bl, g, r); else -> intArrayOf(r, g, bl) }
+        write(cmd(0, 5, 3, o[0], o[1], o[2]))
     }
+
+    private fun mix(a: Int, b: Int, t: Float) = Color.rgb(
+        (Color.red(a) + (Color.red(b) - Color.red(a)) * t).toInt(), (Color.green(a) + (Color.green(b) - Color.green(a)) * t).toInt(), (Color.blue(a) + (Color.blue(b) - Color.blue(a)) * t).toInt())
 
     // ---------- Color y datos de la canción ----------
     private val poll = object : Runnable {
         override fun run() {
             if (!running) return
+            if (sleepAt > 0 && SystemClock.elapsedRealtime() > sleepAt) { sleepAt = 0; stopSelf(); return }
             try { checkMedia() } catch (e: Exception) { if (!ready) status = "Activa el acceso a notificaciones para Luces" }
             h.postDelayed(this, 1000)
         }
@@ -178,11 +191,13 @@ class LightService : Service() {
             }
             if (!mOn) b = 0f
             out(Color.HSVToColor(floatArrayOf(((hue % 360f) + 360f) % 360f, sat.coerceIn(0f, 1f), 1f)), b.coerceIn(0f, 1f))
-            Thread.sleep(55)
+            Thread.sleep(45)
         }
     }
 
-    // ---------- Modo música: graves, volumen y tempo ----------
+    // ---------- Modo música ----------
+    // Bombo y bajo (pasa-bajos de 2 polos ~100 Hz) -> fuerza de ataque -> umbral adaptativo ->
+    // golpes validados contra el pulso del tema (los fuera de tiempo se atenúan).
     private fun loop() {
         try {
             val sr = 44100
@@ -193,9 +208,17 @@ class LightService : Service() {
             val pr = getSharedPreferences("p", 0)
             val buf = ShortArray(1024)
             val dt = 512f / sr
-            val iv = ArrayList<Long>()
-            var lp = 0f; var avg = 0f; var peak = 0.01f; var vol = 0f; var relS = 0f; var pulse = 0f
-            var period = 600f; var lastBeat = 0L; var quiet = 0; var beats = 0; var hueAcc = 0f; var fire = 1f
+            val hist = FloatArray(86); var hi = 0
+            val bins = FloatArray(40)
+            fun addIv(ms: Float) {
+                val i = ((ms - 300f) / 20f).toInt()
+                if (i in bins.indices) { bins[i] += 1f; if (i > 0) bins[i - 1] += 0.5f; if (i < bins.size - 1) bins[i + 1] += 0.5f }
+            }
+            var l1 = 0f; var l2 = 0f; var prevV = 0f; var peakOs = 0.002f; var pv = 0.01f
+            var vol = 0f; var shortE = 0f; var longE = 0f; var pulse = 0f; var quiet = 0
+            var lastBeat = 0L; var lastStrong = 0L; var grid = 0L; var period = 0f
+            var beats = 0; var hueAcc = 0f; var fire = 1f
+            var dropUntil = 0L; var lastDrop = 0L; var fxAt = SystemClock.elapsedRealtime()
             while (running && mode == "music") {
                 val n = rec.read(buf, 0, buf.size)
                 if (n <= 0) continue
@@ -203,47 +226,69 @@ class LightService : Service() {
                 var eb = 0f; var er = 0f
                 for (k in 0 until fr) {
                     val x = (buf[2 * k] + buf[2 * k + 1]) / 65536f
-                    lp += 0.021f * (x - lp)       // pasa-bajos ~150 Hz = bajos
-                    eb += lp * lp; er += x * x
+                    l1 += 0.0143f * (x - l1); l2 += 0.0143f * (l1 - l2)
+                    eb += l2 * l2; er += x * x
                 }
-                val bass = sqrt(eb / fr); val rms = sqrt(er / fr)
-                quiet = if (rms < 0.003f) quiet + 1 else 0
-                peak = max(bass, peak * 0.9993f).coerceAtLeast(0.002f)
-                avg += 0.03f * (bass - avg)
-                val rel = (bass / peak).coerceIn(0f, 1f)
+                val v = sqrt(eb / fr); val rms = sqrt(er / fr)
                 val now = SystemClock.elapsedRealtime()
-                if (bass > avg * 1.3f && rel > 0.3f && now - lastBeat > 280) {
-                    if (lastBeat > 0 && now - lastBeat < 1500) {
-                        iv.add(now - lastBeat); if (iv.size > 9) iv.removeAt(0)
-                        period = iv.sorted()[iv.size / 2].toFloat()
+                quiet = if (rms < 0.003f) quiet + 1 else 0
+                val os = max(0f, v - prevV); prevV = v
+                hist[hi] = os; hi = (hi + 1) % hist.size
+                var mean = 0f; for (q in hist) mean += q
+                mean /= hist.size
+                var sd = 0f; for (q in hist) sd += (q - mean) * (q - mean)
+                sd = sqrt(sd / hist.size)
+                peakOs = max(os, peakOs * 0.9995f).coerceAtLeast(0.0015f)
+                pv = max(v, pv * 0.9993f).coerceAtLeast(0.004f)
+                val prec = pr.getInt("prec", 60) / 100f
+                val thr = mean + (1f + 1.6f * prec) * sd
+                var beat = false
+                if (os > thr && os > 0.18f * peakOs && v > 0.004f && now - lastBeat > 240) {
+                    var s = (os / peakOs).coerceIn(0.4f, 1f)
+                    if (period > 0f && grid > 0L) {
+                        val ph = (now - grid) / period; val f2 = ph - floor(ph)
+                        if (min(f2, 1f - f2) > 0.2f) s *= 0.35f else grid = now
+                    } else if (grid == 0L) grid = now
+                    if (s > 0.45f) {
+                        if (lastStrong > 0) {
+                            for (i in bins.indices) bins[i] *= 0.985f
+                            val iv = (now - lastStrong).toFloat()
+                            addIv(iv); if (iv > 600f) addIv(iv / 2f)
+                            var bi = 0; for (i in bins.indices) if (bins[i] > bins[bi]) bi = i
+                            period = if (bins[bi] > 3f) 310f + 20f * bi else 0f
+                        }
+                        lastStrong = now
                     }
-                    lastBeat = now; pulse = 1f; beats++; hueAcc = (hueAcc + 28f) % 360f
+                    pulse = max(pulse, s); lastBeat = now; beats++; hueAcc = (hueAcc + 28f) % 360f; beat = true
                 }
-                if (now - lastBeat > 3000) period = 600f
-                bpm = if (now - lastBeat < 3000 && iv.size > 2) (60000f / period).toInt() else 0
-                pulse *= exp(-dt / (period * 0.4f / 1000f))   // canción lenta = parpadeo lento
-                vol += 0.05f * (rms * 4f - vol)
-                relS += (if (rel > relS) 0.5f else 0.08f) * (rel - relS)
-                bassLvl = relS
-                val level = 0.3f + 0.7f * vol.coerceIn(0f, 1f)   // música suave = tenue
-                val fl = floatArrayOf(0.25f, 0.12f, 0.02f)[style.coerceIn(0, 2)]
-                var b = if (quiet > 80) 0f else level * (fl + (1f - fl) * max(pulse, relS * 0.7f))
+                if (lastBeat > 0 && now - lastBeat > 6000) { bins.fill(0f); period = 0f; grid = 0L; lastStrong = 0L }
+                pulse *= exp(-dt / ((if (period > 0f) period * 0.33f else 260f).coerceIn(110f, 420f) / 1000f))
+                pulseLvl = pulse; bassLvl = (v / pv).coerceIn(0f, 1f)
+                bpm = if (period > 0f && now - lastBeat < 3000) (60000f / period).toInt() else 0
+                vol += 0.012f * (rms * 4f - vol)
+                shortE += 0.06f * (rms - shortE); longE += 0.004f * (rms - longE)
+                if (drops && now - lastDrop > 8000 && longE > 0.01f && shortE > longE * 1.8f) { dropUntil = now + 800; lastDrop = now }
+                if (autoFx && now - fxAt > 20000) { mfx = (mfx + 1) % 7; fxAt = now }
+                val level = 0.35f + 0.65f * vol.coerceIn(0f, 1f)
+                val fl = floatArrayOf(0.25f, 0.1f, 0f)[style.coerceIn(0, 2)]
+                val rb = if (period > 0f && grid > 0L) 0.5f + 0.5f * cos(2f * PI.toFloat() * ((now - grid) / period)) else pulse
+                var b = if (quiet > 80) 0f else level * (fl + (1f - fl) * pulse)
                 var c = if (useArt) song else Color.HSVToColor(floatArrayOf(mHue, mSat / 100f, 1f))
                 when (mfx) {
                     1 -> if (useArt && pal.isNotEmpty()) c = pal[beats % pal.size]
                     2 -> c = Color.HSVToColor(floatArrayOf(hueAcc, 1f, 1f))
-                    3 -> { fire += 0.5f * (kotlin.random.Random.nextFloat() - fire); c = Color.HSVToColor(floatArrayOf(8f + 30f * (1f - relS), 1f, 1f)); b *= 0.5f + 0.5f * fire }
+                    3 -> { fire += 0.5f * (kotlin.random.Random.nextFloat() - fire); c = Color.HSVToColor(floatArrayOf(8f + 30f * (1f - pulse), 1f, 1f)); b *= 0.6f + 0.4f * fire }
                     4 -> { b = if (quiet > 80) 0f else level * pulse * pulse; c = Color.rgb((Color.red(c) + 510) / 3, (Color.green(c) + 510) / 3, (Color.blue(c) + 510) / 3) }
+                    5 -> if (quiet <= 80) b = level * (0.12f + 0.88f * rb)
+                    6 -> if (useArt && pal.size > 1) c = mix(pal[beats % pal.size], pal[(beats + 1) % pal.size], 1f - pulse)
                 }
+                if (now < dropUntil) { c = Color.WHITE; b = if ((now / 55) % 2 == 0L) 1f else 0f }
                 b = (b * pr.getInt("sens", 100) / 100f).coerceIn(0f, 1f)
-                if (now - lastSend >= 55) {
-                    lastSend = now
-                    out(c, b)
-                }
+                if (now - lastSend >= (if (beat) 20 else 45)) { lastSend = now; out(c, b) }
             }
             rec.stop(); rec.release()
         } catch (e: Exception) { status = "Error de audio: " + e.message }
-        bassLvl = 0f; bpm = 0
+        bassLvl = 0f; bpm = 0; pulseLvl = 0f
     }
 
     override fun onDestroy() {
