@@ -25,7 +25,8 @@ class LightService : Service() {
         @Volatile var song = Color.rgb(255, 80, 0); @Volatile var title = ""; @Volatile var artist = ""; @Volatile var art: Bitmap? = null
         @Volatile var bpm = 0; @Volatile var bassLvl = 0f
         @Volatile var mOn = true; @Volatile var mHue = 280f; @Volatile var mSat = 100; @Volatile var mBri = 100; @Volatile var mFx = 0; @Volatile var mSpeed = 50
-        @Volatile var style = 1; @Volatile var useArt = true
+        @Volatile var style = 1; @Volatile var useArt = true; @Volatile var mfx = 0
+        @Volatile var pal = intArrayOf(Color.rgb(255, 80, 0))
     }
 
     @Volatile private var running = false
@@ -136,34 +137,47 @@ class LightService : Service() {
         lastKey = key; fromArt = bmp != null
         title = t; artist = a; art = bmp
         song = if (bmp != null) fromBitmap(bmp) else Color.HSVToColor(floatArrayOf(abs(key.hashCode()) % 360f, 1f, 1f))
+        if (bmp == null) pal = intArrayOf(song)
     }
 
-    private fun fromBitmap(b: Bitmap): Int {
-        val p = Palette.from(Bitmap.createScaledBitmap(b, 96, 96, true)).maximumColorCount(16).generate()
-        val sw = p.swatches.filter { it.hsl[2] in 0.2f..0.85f }.maxByOrNull { it.population * (0.3f + it.hsl[1]) } ?: p.dominantSwatch
+    private fun boost(c: Int): Int {
         val hsv = FloatArray(3)
-        Color.colorToHSV(sw?.rgb ?: Color.rgb(255, 80, 0), hsv)
+        Color.colorToHSV(c, hsv)
         if (hsv[1] >= 0.15f) hsv[1] = max(hsv[1], 0.75f)
         hsv[2] = 1f
         return Color.HSVToColor(hsv)
     }
 
+    private fun fromBitmap(b: Bitmap): Int {
+        val p = Palette.from(Bitmap.createScaledBitmap(b, 96, 96, true)).maximumColorCount(16).generate()
+        val ok = p.swatches.filter { it.hsl[2] in 0.2f..0.85f }
+        val sw = ok.maxByOrNull { it.population * (0.3f + it.hsl[1]) } ?: p.dominantSwatch
+        val main = boost(sw?.rgb ?: Color.rgb(255, 80, 0))
+        pal = ok.filter { it.hsl[1] > 0.25f }.sortedByDescending { it.population }.take(4).map { boost(it.rgb) }.toIntArray().let { if (it.isEmpty()) intArrayOf(main) else it }
+        return main
+    }
+
     // ---------- Modo manual: color, brillo y efectos ----------
     private fun manual() {
-        var t = 0f; var step = -1; var rh = 0f
+        var t = 0f; var step = -1; var rh = 0f; var fl = 1f
         val rnd = java.util.Random()
         while (running && mode == "manual") {
             t += 0.05f * (0.2f + mSpeed / 50f)
-            var hue = mHue; var b = mBri / 100f
+            var hue = mHue; var b = mBri / 100f; var sat = mSat / 100f
             when (mFx) {
                 1 -> b *= 0.5f + 0.5f * sin(t * 2f)
                 2 -> b *= if ((t * 2).toInt() % 2 == 0) 1f else 0f
                 3 -> hue = (t * 40f) % 360f
                 4 -> b *= exp(-(t % 1.5f) * 4f)
                 5 -> { if (t.toInt() != step) { step = t.toInt(); rh = rnd.nextFloat() * 360f }; hue = rh }
+                6 -> { hue = 10f + rnd.nextFloat() * 30f; sat = 1f; fl += 0.4f * (rnd.nextFloat() - fl); b *= 0.35f + 0.65f * fl }
+                7 -> { hue = if ((t * 3).toInt() % 2 == 0) 0f else 230f; sat = 1f; b *= if ((t * 12).toInt() % 3 == 0) 0f else 1f }
+                8 -> { sat = 0.15f; fl *= 0.82f; if (rnd.nextFloat() < 0.04f) fl = 1f; b *= fl }
+                9 -> { hue = 120f + 160f * (0.5f + 0.5f * sin(t * 0.5f)); b *= 0.5f + 0.5f * sin(t * 0.9f + 1f) }
+                10 -> hue = mHue + 45f * sin(t)
             }
             if (!mOn) b = 0f
-            out(Color.HSVToColor(floatArrayOf(hue, mSat / 100f, 1f)), b)
+            out(Color.HSVToColor(floatArrayOf(((hue % 360f) + 360f) % 360f, sat.coerceIn(0f, 1f), 1f)), b.coerceIn(0f, 1f))
             Thread.sleep(55)
         }
     }
@@ -181,7 +195,7 @@ class LightService : Service() {
             val dt = 512f / sr
             val iv = ArrayList<Long>()
             var lp = 0f; var avg = 0f; var peak = 0.01f; var vol = 0f; var relS = 0f; var pulse = 0f
-            var period = 600f; var lastBeat = 0L; var quiet = 0
+            var period = 600f; var lastBeat = 0L; var quiet = 0; var beats = 0; var hueAcc = 0f; var fire = 1f
             while (running && mode == "music") {
                 val n = rec.read(buf, 0, buf.size)
                 if (n <= 0) continue
@@ -203,7 +217,7 @@ class LightService : Service() {
                         iv.add(now - lastBeat); if (iv.size > 9) iv.removeAt(0)
                         period = iv.sorted()[iv.size / 2].toFloat()
                     }
-                    lastBeat = now; pulse = 1f
+                    lastBeat = now; pulse = 1f; beats++; hueAcc = (hueAcc + 28f) % 360f
                 }
                 if (now - lastBeat > 3000) period = 600f
                 bpm = if (now - lastBeat < 3000 && iv.size > 2) (60000f / period).toInt() else 0
@@ -214,10 +228,17 @@ class LightService : Service() {
                 val level = 0.3f + 0.7f * vol.coerceIn(0f, 1f)   // música suave = tenue
                 val fl = floatArrayOf(0.25f, 0.12f, 0.02f)[style.coerceIn(0, 2)]
                 var b = if (quiet > 80) 0f else level * (fl + (1f - fl) * max(pulse, relS * 0.7f))
+                var c = if (useArt) song else Color.HSVToColor(floatArrayOf(mHue, mSat / 100f, 1f))
+                when (mfx) {
+                    1 -> if (useArt && pal.isNotEmpty()) c = pal[beats % pal.size]
+                    2 -> c = Color.HSVToColor(floatArrayOf(hueAcc, 1f, 1f))
+                    3 -> { fire += 0.5f * (kotlin.random.Random.nextFloat() - fire); c = Color.HSVToColor(floatArrayOf(8f + 30f * (1f - relS), 1f, 1f)); b *= 0.5f + 0.5f * fire }
+                    4 -> { b = if (quiet > 80) 0f else level * pulse * pulse; c = Color.rgb((Color.red(c) + 510) / 3, (Color.green(c) + 510) / 3, (Color.blue(c) + 510) / 3) }
+                }
                 b = (b * pr.getInt("sens", 100) / 100f).coerceIn(0f, 1f)
                 if (now - lastSend >= 55) {
                     lastSend = now
-                    out(if (useArt) song else Color.HSVToColor(floatArrayOf(mHue, mSat / 100f, 1f)), b)
+                    out(c, b)
                 }
             }
             rec.stop(); rec.release()
