@@ -9,6 +9,6 @@ jobs:
         with: { distribution: temurin, java-version: 17 }
       - uses: gradle/actions/setup-gradle@v4
         with: { gradle-version: 8.9 }
-      - run: gradle assembleDebug --no-daemon
+      - run: gradle -p "$(dirname "$(find . -name settings.gradle.kts | head -n 1)")" assembleDebug --no-daemon
       - uses: actions/upload-artifact@v4
-        with: { name: luces-apk, path: app/build/outputs/apk/debug/app-debug.apk }
+        with: { name: luces-apk, path: "**/app-debug.apk" }
