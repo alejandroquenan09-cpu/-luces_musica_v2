@@ -31,6 +31,7 @@ class LightService : Service() {
         @Volatile var autoFx = false; @Volatile var drops = true; @Volatile var sleepAt = 0L
         @Volatile var testAt = 0L; @Volatile var dropAt = 0L; @Volatile var inst: LightService? = null
         @Volatile var playing = false; @Volatile var durMs = 0L; @Volatile var posBase = 0L; @Volatile var posTime = 0L
+        @Volatile var buildUp = false; @Volatile var recBuf: StringBuilder? = null; @Volatile var recUntil = 0L
         val bands = FloatArray(16)
         @Volatile var gR = 100; @Volatile var gG = 100; @Volatile var gB = 100; @Volatile var order = 0; @Volatile var gamma10 = 14
     }
@@ -215,8 +216,10 @@ class LightService : Service() {
     }
 
     // ---------- Modo música ----------
-    // Validado en simulación (EDM, reggaetón, drum&bass, baladas): bombo/bajo -> ataque en escala log ->
-    // umbral adaptativo -> golpes. Drop = golpe fuerte cuando vuelve el bajo tras un corte >1.5 s en un tema rítmico.
+    // Validado en simulación (EDM, reggaetón, trap, drum&bass, baladas, K-pop con subida y coro).
+    // Golpes: bombo/bajo -> ataque en escala log -> umbral adaptativo.
+    // Drops (3 señales): A) vuelve el bajo tras un corte; B) termina una subida (riser de agudos) y entra un golpe fuerte;
+    // C) salto brusco del bajo respecto a los últimos segundos.
     private fun loop() {
         try {
             val sr = 44100
@@ -227,8 +230,8 @@ class LightService : Service() {
             val pr = getSharedPreferences("p", 0)
             val buf = ShortArray(1024)
             val dt = 512f / sr
+            val t0 = SystemClock.elapsedRealtime()
             val hist = FloatArray(86); var hi = 0
-            val hist2 = FloatArray(43); var hj = 0
             val bins = FloatArray(40)
             fun addIv(ms: Float) {
                 val i = ((ms - 300f) / 20f).toInt()
@@ -237,18 +240,22 @@ class LightService : Service() {
             val cut = floatArrayOf(50f, 80f, 120f, 180f, 260f, 380f, 550f, 800f, 1200f, 1800f, 2700f, 4000f, 6000f, 9000f, 13000f)
             val ca = FloatArray(15) { (2.0 * PI * cut[it] / sr).toFloat().coerceAtMost(0.95f) }
             val lp = FloatArray(15); val be = FloatArray(16); val bp = FloatArray(16) { 0.001f }
-            var l1 = 0f; var l2 = 0f; var lv1 = 0f; var lv2 = 0f; var peakOs = 0.3f; var pv = 0.01f; var m1 = 0f
+            var l1 = 0f; var l2 = 0f; var lv1 = 0f; var lv2 = 0f; var peakOs = 0.3f; var pv = 0.01f
             var vSm = 0f; var vAvg = 0f; var vol = 0f; var pulse = 0f; var quiet = 0; var zero = 0; var cen = 0f
-            var lastBeat = 0L; var lastStrong = 0L; var lastMid = 0L; var grid = 0L; var period = 0f
+            var hF = 0f; var hM = 0f; var hS = 0f; var rF = 0f; var rS = 0f; var vF = 0f; var vS = 0f
+            var rise = 0f; var build = false; var hPeak = 0f; var buildAt = 0L; var armed = -1L; var bphase = 0f
+            var lastBeat = 0L; var lastStrong = 0L; var grid = 0L; var period = 0f; var lastS = 0f
             var calmStart = -1L; var lcLen = 0L; var lcStart = -1L; var lcEnd = 0L
             val strong = ArrayList<Long>()
-            var beats = 0; var cidx = 0; var hueAcc = 0f; var fire = 1f
-            var dropAt0 = 0L; var lastDrop = 0L; var fxAt = SystemClock.elapsedRealtime()
+            var beats = 0; var barAt = 0L; var barIdx = 0; var hueAcc = 0f; var fire = 1f
+            var spark = 0f; var sparkC = song; var flash = 0f; var echoAt = 0L
+            var dropAt0 = 0L; var lastDrop = 0L; var dropN = 0; var fxAt = SystemClock.elapsedRealtime()
+            fun startDrop(now: Long) { dropAt0 = now; lastDrop = now; dropAt = now; armed = -1L; dropN++; barIdx++; barAt = now; build = false; rise = 0f }
             while (running && mode == "music") {
                 val n = rec.read(buf, 0, buf.size)
                 if (n <= 0) continue
                 val fr = n / 2
-                var eb = 0f; var er = 0f
+                var eb = 0f; var er = 0f; var eh = 0f
                 java.util.Arrays.fill(be, 0f)
                 for (k in 0 until fr) {
                     val x = (buf[2 * k] + buf[2 * k + 1]) / 65536f
@@ -257,10 +264,12 @@ class LightService : Service() {
                     var prev = 0f
                     for (i in 0 until 15) { lp[i] += ca[i] * (x - lp[i]); val dd = lp[i] - prev; be[i] += dd * dd; prev = lp[i] }
                     val d2 = x - prev; be[15] += d2 * d2
+                    val hh = x - lp[10]; eh += hh * hh
                 }
-                val v = sqrt(eb / fr); val rms = sqrt(er / fr)
+                val v = sqrt(eb / fr); val rms = sqrt(er / fr); val hv = sqrt(eh / fr)
                 val now = SystemClock.elapsedRealtime()
-                // espectro en vivo (16 bandas) y centroide para el efecto Espectro
+                val warm = now - t0 > 8000
+                // espectro en vivo (16 bandas) y centroide
                 var sumE = 0f; var sumK = 0f
                 for (i in 0 until 16) {
                     val lvl = sqrt(be[i] / fr)
@@ -285,8 +294,23 @@ class LightService : Service() {
                 peakOs = max(os, peakOs * 0.9995f).coerceAtLeast(0.3f)
                 pv = max(v, pv * 0.9993f).coerceAtLeast(0.004f)
                 vSm += 0.12f * (v - vSm); vAvg += 0.0012f * (v - vAvg)
+                hF += 0.05f * (hv - hF); hM += 0.02f * (hv - hM); hS += 0.004f * (hv - hS)
+                rF += 0.05f * (rms - rF); rS += 0.004f * (rms - rS); vF += 0.05f * (v - vF); vS += 0.004f * (v - vS)
                 if (vSm < 0.3f * vAvg) { if (calmStart < 0) calmStart = now }
                 else if (vSm > 0.5f * vAvg) { if (calmStart > 0) { lcLen = now - calmStart; lcEnd = now; lcStart = calmStart }; calmStart = -1L }
+                // subida (riser): agudos que crecen de forma sostenida
+                if (hM > 1.35f * hS && hS > 0.002f && warm) rise += dt else rise = max(0f, rise - 2f * dt)
+                if (!build && rise >= 1.2f) { build = true; hPeak = hM; buildAt = now }
+                if (build) {
+                    hPeak = max(hPeak, hM)
+                    if ((hF < 0.55f * hPeak && hM < 0.85f * hPeak) || now - buildAt > 14000) {
+                        val fresh = now - buildAt <= 14000
+                        build = false; rise = 0f
+                        if (fresh) armed = now + 700
+                        if (drops && fresh && vF > 1.4f * vS && rS > 0.01f && now - lastDrop > 8000) startDrop(now)
+                    }
+                }
+                buildUp = build && drops
                 val prec = pr.getInt("prec", 60) / 100f
                 val thr = max(mean + (1f + 1.6f * prec) * sd, 0.22f)
                 var beat = false
@@ -308,33 +332,40 @@ class LightService : Service() {
                     }
                     var cs = -1L; var cl = 0L
                     if (calmStart > 0) { cs = calmStart; cl = now - calmStart } else if (now - lcEnd < 300) { cs = lcStart; cl = lcLen }
-                    if (drops && s >= 0.6f && cl >= 1500 && cs > 0 && now - lastDrop > 6000 && strong.count { it > cs - 12000 && it <= cs } >= 8) { dropAt0 = now; lastDrop = now; dropAt = now }
-                    pulse = max(pulse, s); lastBeat = now; beats++; hueAcc = (hueAcc + 28f) % 360f; beat = true
+                    var ok = false
+                    if (s >= 0.6f && cl >= 1500 && cs > 0 && strong.count { it > cs - 12000 && it <= cs } >= 8) ok = true
+                    if (s >= 0.6f && now < armed) ok = true
+                    if (s >= 0.7f && vS > 0.004f && vF > 1.6f * vS && warm) ok = true
+                    if (drops && ok && now - lastDrop > 8000) startDrop(now)
+                    pulse = max(pulse, s); lastS = s; lastBeat = now; beats++; hueAcc = (hueAcc + 28f) % 360f; beat = true
                 }
                 if (lastBeat > 0 && now - lastBeat > 6000) { bins.fill(0f); period = 0f; grid = 0L; lastStrong = 0L }
-                // golpes de caja/palmas (medios-agudos): cambian el color en Discoteca
-                var mE = 0f; for (i in 9..12) mE += be[i]
-                val lm = ln(1f + 30f * sqrt(mE / fr)); val om = max(0f, lm - m1); m1 = lm
-                hist2[hj] = om; hj = (hj + 1) % hist2.size
-                var mm = 0f; for (q in hist2) mm += q
-                mm /= hist2.size
-                var sm2 = 0f; for (q in hist2) sm2 += (q - mm) * (q - mm)
-                sm2 = sqrt(sm2 / hist2.size)
-                var midHit = false
-                if (om > max(0.3f, mm + 2.2f * sm2) && now - lastMid > 160) { lastMid = now; midHit = true; cidx++ }
+                // registro de diagnóstico (se puede compartir desde Ajustes)
+                val rbuf = recBuf
+                if (rbuf != null && now < recUntil) {
+                    rbuf.append(now - t0).append(',').append((v * 1e5f).toInt()).append(',').append((rms * 1e5f).toInt()).append(',').append((hv * 1e5f).toInt())
+                    for (i in 0 until 16) rbuf.append(',').append((sqrt(be[i] / fr) * 1e5f).toInt())
+                    rbuf.append(if (beat) ",1" else ",0").append(if (dropAt0 == now) ",1\n" else ",0\n")
+                }
                 pulse *= exp(-dt / ((if (period > 0f) period * 0.33f else 260f).coerceIn(110f, 420f) / 1000f))
+                if (mfx == 10) { if (beat && lastS >= 0.6f) echoAt = now + 150; if (echoAt > 0 && now >= echoAt) { pulse = max(pulse, 0.6f); echoAt = 0L } }
                 pulseLvl = pulse; bassLvl = (v / pv).coerceIn(0f, 1f)
                 bpm = if (period > 0f && now - lastBeat < 3000) (60000f / period).toInt() else 0
                 vol += 0.012f * (rms * 4f - vol)
-                if (autoFx && now - fxAt > 20000) { mfx = (mfx + 1) % 9; fxAt = now }
+                if (autoFx && now - fxAt > 20000) { mfx = if (mfx >= 11) 1 else mfx + 1; fxAt = now }
+                val barMs = if (period > 0f) period * 4f else 2400f
+                if ((lastStrong == now && now - barAt >= barMs * 0.9f) || now - barAt > barMs * 1.6f) { barAt = now; barIdx++ }
                 val level = 0.35f + 0.65f * vol.coerceIn(0f, 1f)
                 val fl = floatArrayOf(0.25f, 0.1f, 0f)[style.coerceIn(0, 2)]
                 val rb = if (period > 0f && grid > 0L) 0.5f + 0.5f * cos(2f * PI.toFloat() * ((now - grid) / period)) else pulse
+                val hiL = ((bands[12] + bands[13] + bands[14] + bands[15]) / 4f).coerceIn(0f, 1f)
+                val loL = ((bands[0] + bands[1] + bands[2] + bands[3]) / 4f).coerceIn(0f, 1f)
+                val mdL = ((bands[4] + bands[5] + bands[6] + bands[7] + bands[8] + bands[9] + bands[10]) / 7f).coerceIn(0f, 1f)
                 var b = if (quiet > 80) 0f else level * (fl + (1f - fl) * pulse)
                 val p = pal
                 var c = if (useArt) song else Color.HSVToColor(floatArrayOf(mHue, mSat / 100f, 1f))
                 when (mfx) {
-                    0 -> c = if (useArt) p[(cidx + beats / 8) % p.size] else Color.HSVToColor(floatArrayOf((mHue + 47f * cidx) % 360f, mSat / 100f, 1f))
+                    0 -> { c = if (useArt) p[barIdx % p.size] else Color.HSVToColor(floatArrayOf((mHue + 47f * barIdx) % 360f, mSat / 100f, 1f)); c = mix(c, Color.WHITE, 0.45f * hiL * hiL) }
                     2 -> if (useArt) c = p[beats % p.size]
                     3 -> c = Color.HSVToColor(floatArrayOf(hueAcc, 1f, 1f))
                     4 -> { fire += 0.5f * (kotlin.random.Random.nextFloat() - fire); c = Color.HSVToColor(floatArrayOf(8f + 30f * (1f - pulse), 1f, 1f)); b *= 0.6f + 0.4f * fire }
@@ -342,25 +373,48 @@ class LightService : Service() {
                     6 -> if (quiet <= 80) b = level * (0.12f + 0.88f * rb)
                     7 -> if (useArt && p.size > 1) c = mix(p[beats % p.size], p[(beats + 1) % p.size], 1f - pulse)
                     8 -> c = Color.HSVToColor(floatArrayOf((cen / 15f * 270f).coerceIn(0f, 270f), 1f, 1f))
+                    9 -> {
+                        val mx = max(max(loL, mdL), hiL).coerceAtLeast(0.05f)
+                        c = Color.rgb((255 * loL / mx).toInt().coerceIn(0, 255), (255 * mdL / mx).toInt().coerceIn(0, 255), (255 * hiL / mx).toInt().coerceIn(0, 255))
+                        b = if (quiet > 80) 0f else level * (0.15f + 0.85f * max(pulse, (loL + mdL + hiL) / 3f))
+                    }
+                    11 -> {
+                        if (kotlin.random.Random.nextFloat() < 0.3f * hiL * hiL) { spark = 1f; sparkC = p[rnd0(p.size)] }
+                        spark *= exp(-dt / 0.06f); c = sparkC
+                        b = if (quiet > 80) 0f else level * (0.05f + 0.95f * max(spark, pulse * 0.4f))
+                    }
+                    12 -> { b = if (quiet <= 80 && now - lastBeat < 70) 1f else 0f; if (pulse > 0.85f) c = Color.WHITE }
                 }
-                // anticipación: durante un corte del bajo las luces respiran y suben poco a poco
-                if (drops && calmStart > 0 && lastStrong > 0 && now - calmStart in 700..6000) {
+                // subida: crescendo con parpadeo cada vez más rápido y color que se blanquea
+                if (build && drops) {
+                    val k = ((now - buildAt) / 6000f).coerceIn(0f, 1f)
+                    bphase += dt * (2f + 14f * k)
+                    val flick = 0.5f + 0.5f * sin(2f * PI.toFloat() * bphase)
+                    c = mix(c, Color.WHITE, 0.6f * k * k)
+                    b = max(level * (0.2f + 0.5f * k) * (0.5f + 0.5f * flick), pulse * level * 0.8f)
+                } else if (drops && calmStart > 0 && lastStrong > 0 && now - calmStart in 700..6000) {
                     val k = ((now - calmStart - 700) / 5300f).coerceIn(0f, 1f)
                     b = level * (0.1f + 0.5f * k) * (0.5f + 0.5f * sin(now / 1000f * 2f * PI.toFloat() * (1f + 3f * k)))
                 }
-                // show del drop: estrobo blanco y luego explosión de color
+                // show del drop (cambia en cada drop): estrobo+explosión, apagón+flashes, rayos, ola arcoíris
                 val d0 = now - dropAt0
                 if (dropAt0 > 0 && d0 < 3600) {
-                    if (d0 < 700) { c = Color.WHITE; b = if ((now / 55) % 2 == 0L) 1f else 0f }
-                    else { c = Color.HSVToColor(floatArrayOf((now * 0.54f) % 360f, 1f, 1f)); b = 0.55f + 0.45f * pulse }
+                    when (dropN % 4) {
+                        0 -> if (d0 < 700) { c = Color.WHITE; b = if ((now / 55) % 2 == 0L) 1f else 0f } else { c = Color.HSVToColor(floatArrayOf((now * 0.54f) % 360f, 1f, 1f)); b = 0.55f + 0.45f * pulse }
+                        1 -> if (d0 < 150) { c = Color.WHITE; b = 1f } else if (d0 < 400) { b = 0f } else { c = p[beats % p.size]; b = 0.3f + 0.7f * pulse }
+                        2 -> { if (kotlin.random.Random.nextFloat() < 0.14f) flash = 1f; flash *= exp(-dt / 0.08f); c = mix(Color.rgb(20, 40, 255), Color.WHITE, flash); b = 0.12f + 0.88f * flash }
+                        else -> if (d0 < 1200) { c = Color.HSVToColor(floatArrayOf((d0 * 0.72f) % 360f, 1f, 1f)); b = 1f } else { c = p[beats % p.size]; b = 0.4f + 0.6f * pulse }
+                    }
                 }
                 b = (b * pr.getInt("sens", 100) / 100f).coerceIn(0f, 1f)
-                if (now - lastSend >= (if (beat || midHit) 20 else 45)) { lastSend = now; out(c, b) }
+                if (now - lastSend >= (if (beat) 20 else 45)) { lastSend = now; out(c, b) }
             }
             rec.stop(); rec.release()
         } catch (e: Exception) { status = "Error de audio: " + e.message }
-        bassLvl = 0f; bpm = 0; pulseLvl = 0f; java.util.Arrays.fill(bands, 0f)
+        bassLvl = 0f; bpm = 0; pulseLvl = 0f; buildUp = false; java.util.Arrays.fill(bands, 0f)
     }
+
+    private fun rnd0(n: Int) = (kotlin.random.Random.nextFloat() * n).toInt().coerceIn(0, n - 1)
 
     override fun onDestroy() {
         running = false; mode = "off"; inst = null

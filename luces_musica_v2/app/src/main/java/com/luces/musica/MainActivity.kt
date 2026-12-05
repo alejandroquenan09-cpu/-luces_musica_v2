@@ -35,6 +35,7 @@ class MainActivity : Activity() {
     private lateinit var tCur: TextView
     private lateinit var tEnd: TextView
     private lateinit var playB: TextView
+    private lateinit var recInfo: TextView
     private lateinit var dropTag: TextView
     private lateinit var spec: SpectrumView
     private lateinit var prev: View
@@ -144,6 +145,7 @@ class MainActivity : Activity() {
             addView(seek, lp(-1, dp(5), dp(14))); addView(times, lp(-1, -2, dp(4))); addView(ctrls)
         }
         status = tv("", 14f, Color.WHITE)
+        recInfo = tv("Sin grabación", 13f, Color.WHITE).apply { setPadding(0, dp(8), 0, 0) }
         val music = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             addView(hero)
@@ -153,7 +155,7 @@ class MainActivity : Activity() {
             addView(card(lab("Estado"), status))
             addView(card(
                 lab("Efecto musical"),
-                chips(listOf("Discoteca", "Pulso", "Paleta", "Arcoíris", "Fuego", "Rayos", "Respiración", "Fusión", "Espectro"), { LightService.mfx }) { LightService.mfx = it },
+                chips(listOf("Show", "Pulso", "Paleta", "Arcoíris", "Fuego", "Rayos", "Respiración", "Fusión", "Espectro", "Ecualizador RGB", "Latido", "Chispas", "Estrobo"), { LightService.mfx }) { LightService.mfx = it },
                 lab("Estilo de reacción"),
                 chips(listOf("Suave", "Normal", "Fuerte"), { LightService.style }) { LightService.style = it },
                 lab("Color de las luces"),
@@ -213,6 +215,9 @@ class MainActivity : Activity() {
             addView(card(lab("Orden de color de la cinta"), tv("Pulsa Probar con las luces conectadas: deben salir rojo, verde y azul en ese orden. Si no, cambia el orden de color.", 12f, DIM),
                 chips(listOf("RGB", "RBG", "GRB", "GBR", "BRG", "BGR"), { LightService.order }) { LightService.order = it },
                 btn("Probar colores (rojo, verde, azul)", false) { LightService.testAt = SystemClock.elapsedRealtime() }))
+            addView(card(lab("Diagnóstico para mejorar el ritmo"), tv("Con el modo música activo, pon una canción que no reaccione bien, pulsa Grabar y compártemelo: así afino el detector con tu música real.", 12f, DIM), recInfo,
+                btn("⏺  Grabar 30 s", false) { LightService.recBuf = StringBuilder("t,v,rms,hi," + (0..15).joinToString(",") { "b$it" } + ",beat,drop\n"); LightService.recUntil = SystemClock.elapsedRealtime() + 30000L },
+                btn("📤  Compartir registro", false) { shareLog() }))
             addView(card(lab("Balance y contraste"), tv("Las cintas mezclan mal algunos colores. Baja el canal que se pase.", 12f, DIM),
                 slider("Rojo", 100, LightService.gR) { LightService.gR = it },
                 slider("Verde", 100, LightService.gG) { LightService.gG = it },
@@ -268,9 +273,21 @@ class MainActivity : Activity() {
         seek.progress = if (d > 0) (1000L * pos.coerceIn(0L, d) / d).toInt() else 0
         tCur.text = fmt(pos); tEnd.text = fmt(d)
         playB.text = if (LightService.playing) "⏸" else "▶"
-        dropTag.visibility = if (now - LightService.dropAt < 3000) View.VISIBLE else View.INVISIBLE
+        val inDrop = now - LightService.dropAt < 3000
+        dropTag.text = if (inDrop) "🔥  DROP" else "⚡  SUBIENDO…"
+        dropTag.visibility = if (inDrop || LightService.buildUp) View.VISIBLE else View.INVISIBLE
+        val rbf = LightService.recBuf
+        recInfo.text = if (rbf == null) "Sin grabación" else if (now < LightService.recUntil) "Grabando… quedan ${(LightService.recUntil - now) / 1000} s (con el modo música activo)" else "Listo: ${rbf.length / 1024} KB. Pulsa Compartir"
         info.text = "♪ " + (if (LightService.bpm > 0) "${LightService.bpm} BPM" else "— BPM") + "   ·   " + (if (LightService.mode == "music") "Reaccionando a la música" else "Música detenida")
         h.postDelayed({ tick() }, 300)
+    }
+
+    private fun shareLog() {
+        val rb = LightService.recBuf
+        if (rb == null || rb.length < 100) { Toast.makeText(this, "Primero graba con el modo música activo", Toast.LENGTH_LONG).show(); return }
+        val f = java.io.File(cacheDir, "diagnostico.csv"); f.writeText(rb.toString())
+        val uri = androidx.core.content.FileProvider.getUriForFile(this, "com.luces.musica.fp", f)
+        startActivity(Intent.createChooser(Intent(Intent.ACTION_SEND).setType("text/csv").putExtra(Intent.EXTRA_STREAM, uri).addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION), "Compartir registro"))
     }
 
     private fun perms(next: () -> Unit) {
